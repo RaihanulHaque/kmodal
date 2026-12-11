@@ -5,3 +5,4 @@ dist/
 kmodal_outputs/
 .venv/
 .DS_Store
+kmodal_drive/
