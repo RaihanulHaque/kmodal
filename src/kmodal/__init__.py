@@ -43,9 +43,12 @@ import zipfile
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+from .drive import clean_folder as _clean_folder, drive_commit, drive_path
+
 __version__ = "0.1.0"
 
-__all__ = ["App", "Function", "Call", "RemoteError", "upload", "input_path", "is_remote"]
+__all__ = ["App", "Function", "Call", "RemoteError", "upload", "input_path", "is_remote",
+           "drive_path", "drive_commit"]
 
 PICKLE_PROTOCOL = 4  # readable by every Python Kaggle is likely to run
 RESULT_FILE = "kmodal_result.pkl"
@@ -189,11 +192,22 @@ os.environ["KMODAL_REMOTE"] = "1"
 RUN_ID = {run_id!r}
 SRC = "/tmp/kmodal_src"
 OUT = "/kaggle/working/{result_file}"
+DRIVE = {drive!r}  # None or (folder, secret name, seconds between syncs)
 
 def _save(d):
     d["run_id"] = RUN_ID
     with open(OUT, "wb") as f:
         pickle.dump(d, f, protocol={protocol})
+
+def _finish(d):
+    """Save the result first, then do the last Drive sync and record any failure."""
+    _save(d)
+    if DRIVE:
+        from kmodal import drive
+        err = drive.finish()
+        if err:
+            d["drive_error"] = err
+            _save(d)
 
 try:
     zipfile.ZipFile(io.BytesIO(base64.b64decode({bundle!r}))).extractall(SRC)
@@ -213,18 +227,23 @@ try:
     fn = getattr(mod, {func!r})
     fn = getattr(fn, "fn", fn)
     args, kwargs = pickle.loads(base64.b64decode({payload!r}))
+    if DRIVE:
+        from kmodal import drive
+        drive.start(*DRIVE)
     print("[kmodal] running {module}.{func}", flush=True)
     value = fn(*args, **kwargs)
 except BaseException as e:
     tb = traceback.format_exc()
     print(tb, file=sys.stderr, flush=True)
-    _save({{"ok": False, "error": f"{{type(e).__name__}}: {{e}}", "traceback": tb}})
+    _finish({{"ok": False, "error": f"{{type(e).__name__}}: {{e}}", "traceback": tb}})
     raise
+result = {{"ok": True, "value": value}}
 try:
-    _save({{"ok": True, "value": value}})
+    pickle.dumps(result, protocol={protocol})
 except Exception as e:
     print(f"[kmodal] return value not picklable ({{e}}); returning repr()", flush=True)
-    _save({{"ok": True, "value": repr(value), "unpicklable": True}})
+    result = {{"ok": True, "value": repr(value), "unpicklable": True}}
+_finish(result)
 print("[kmodal] done", flush=True)
 '''
 
@@ -240,15 +259,24 @@ class App:
     def function(self, gpu: str | None = "T4", *, pip: Iterable[str] = (), datasets: Iterable[str] = (),
                  kernels: Iterable[str] = (), models: Iterable[str] = (), competitions: Iterable[str] = (),
                  include: Iterable[str] = (), secrets: Iterable[str] = (), internet: bool = True,
-                 timeout: int | None = None, private: bool = True, name: str | None = None):
+                 timeout: int | None = None, private: bool = True, name: str | None = None,
+                 drive: str | None = None, drive_every: float | None = 300, drive_secret: str = "RCLONE_CONF"):
         """Decorator. gpu: "T4" (default, T4 x2), "P100", "TPU", None for CPU, or a raw Kaggle accelerator id.
         datasets/kernels/models/competitions: Kaggle refs mounted read-only under /kaggle/input (see input_path).
         kernels= lets one job read another job's outputs, e.g. kernels=["me/myproj-train"].
         include: extra local files/dirs (relative to your script) shipped with the code.
-        secrets: Kaggle Secret names exported as env vars (attach them once in the Kaggle UI)."""
+        secrets: Kaggle Secret names exported as env vars (attach them in the Kaggle UI).
+        drive: Google Drive folder to restore at start and sync back (see drive_path, drive_commit).
+        drive_every: seconds between background syncs, None for only at the end.
+        drive_secret: Kaggle Secret holding an rclone config with a [gdrive] section."""
+        if drive is not None:
+            drive = _clean_folder(drive)
+            if not internet:
+                raise ValueError("drive= needs internet=True")
         opts = dict(gpu=gpu, pip=list(pip), datasets=list(datasets), kernels=list(kernels), models=list(models),
                     competitions=list(competitions), include=list(include), secrets=list(secrets),
-                    internet=internet, timeout=timeout, private=private, name=name)
+                    internet=internet, timeout=timeout, private=private, name=name,
+                    drive=drive, drive_every=drive_every, drive_secret=drive_secret)
 
         def deco(fn: Callable) -> Function:
             return Function(self, fn, opts)
@@ -272,7 +300,8 @@ class Function:
     def slug(self) -> str:
         return _slugify(self.opts["name"] or f"{self.app.name}-{self.fn.__name__}")
 
-    def spawn(self, *args, _slug: str | None = None, _stream: bool = True, **kwargs) -> "Call":
+    def spawn(self, *args, _slug: str | None = None, _stream: bool = True,
+              _drive_sub: str = "", **kwargs) -> "Call":
         """Start a run and return immediately with a Call handle."""
         if is_remote():
             raise RuntimeError("Nested .remote() calls inside a Kaggle job are not supported.")
@@ -283,7 +312,8 @@ class Function:
         run_id = uuid.uuid4().hex
         payload = pickle.dumps((args, kwargs), protocol=PICKLE_PROTOCOL)
         bundle = _zip_sources(root, files, o["include"], Path(inspect.getsourcefile(self.fn)).resolve().parent)
-        runner = _RUNNER.format(run_id=run_id, result_file=RESULT_FILE, protocol=PICKLE_PROTOCOL,
+        drive = (o["drive"] + _drive_sub, o["drive_secret"], o["drive_every"]) if o["drive"] else None
+        runner = _RUNNER.format(run_id=run_id, drive=drive, result_file=RESULT_FILE, protocol=PICKLE_PROTOCOL,
                                 bundle=base64.b64encode(bundle).decode(), pip=o["pip"], secrets=o["secrets"],
                                 module=module, func=self.fn.__name__,
                                 payload=base64.b64encode(payload).decode())
@@ -324,12 +354,14 @@ class Function:
 
     def map(self, *iterables, max_concurrency: int = 2, kwargs: dict | None = None) -> list:
         """Run one Kaggle job per input (like Modal's .map). Kaggle caps concurrent GPU sessions, so keep this small."""
+        # With drive=, each item gets its own subfolder (m0, m1, ...) so parallel jobs don't overwrite each other.
         items = list(zip(*iterables))
         kwargs = kwargs or {}
 
         def one(i_args):
             i, a = i_args
-            return self.spawn(*a, _slug=_slugify(f"{self.slug[:44]}-m{i}"), _stream=False, **kwargs).get()
+            return self.spawn(*a, _slug=_slugify(f"{self.slug[:44]}-m{i}"), _stream=False,
+                              _drive_sub=f"/m{i}", **kwargs).get()
 
         with cf.ThreadPoolExecutor(max_workers=max_concurrency) as ex:
             return list(ex.map(one, enumerate(items)))
@@ -421,6 +453,8 @@ class Call:
             break
         if res is None or res.get("run_id") != self.run_id:
             raise RemoteError(f"{self.kernel} ended with status '{st}' and no result. Last log lines:\n{self._log_tail()}")
+        if res.get("drive_error"):
+            print(f"[kmodal] warning: the last Google Drive sync failed, so Drive may be out of date: {res['drive_error']}")
         if not res["ok"]:
             raise RemoteError(f"{self.kernel}: {res['error']}", res.get("traceback", ""))
         print(f"[kmodal] outputs in {self.output_dir}/")

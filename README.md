@@ -55,8 +55,9 @@ Also verify your phone number on kaggle.com (Settings). Without it, kernels get 
 | `f.map(xs)` | `f.map(xs, max_concurrency=2)`: one Kaggle job per item |
 | `f.local(...)` | same |
 | Volumes | `kmodal.upload("./data", "my-data")` → `datasets=["you/my-data"]`; read with `kmodal.input_path("my-data")` |
+| Persistent folder | `drive="kmodal/myproj"` syncs a Google Drive folder (experimental, see below) |
 | Chaining jobs | `kernels=["you/myproj-train"]` mounts another job's outputs |
-| Secrets | `secrets=["HF_TOKEN"]` → env var (add the secret in the Kaggle UI and attach it to the kernel once) |
+| Secrets | `secrets=["HF_TOKEN"]` → env var (add the secret in the Kaggle UI and attach it to the kernel; not yet verified that it stays attached across pushes) |
 | Timeout | `timeout=3600` (seconds) |
 
 Other options: `include=["configs/", "data.yaml"]` (extra local files shipped with the code), `models=[...]`, `competitions=[...]`, `internet=False`, `private=True` (default), `name="custom-slug"`. `kmodal.is_remote()` tells you whether code is running inside a job.
@@ -77,6 +78,47 @@ kmodal upload ./data my-data                      # folder → private Kaggle da
 ```
 
 `run` also takes `--pip`, `--dataset` (both repeatable), `--timeout`, and `--no-logs`. Ctrl-C stops waiting, but the job keeps running on Kaggle.
+
+## Google Drive sync (experimental)
+
+Keeps checkpoints and results in a Google Drive folder, so the next run can resume from them.
+
+```python
+@app.function(gpu="T4", drive="kmodal/myproj", timeout=6*3600)
+def train():
+    ckpt = os.path.join(kmodal.drive_path(), "last.pt")   # restored from Drive before this runs
+    start = torch.load(ckpt)["epoch"] + 1 if os.path.exists(ckpt) else 0
+    for epoch in range(start, 100):
+        ...
+        torch.save({"epoch": epoch, "model": model.state_dict()}, ckpt)
+        kmodal.drive_commit()                             # optional: copy to Drive right now
+```
+
+It's a sync through [rclone](https://rclone.org), not a mount. The folder is downloaded when the job starts. New and changed files are uploaded every `drive_every` seconds (default 300, `None` for only at the end), on `kmodal.drive_commit()`, and when the function returns or raises.
+
+**Setup**
+
+1. Install rclone locally and sign in. The `drive.file` scope limits the token to files rclone itself created:
+   ```bash
+   rclone config create gdrive drive scope=drive.file
+   ```
+2. Print that one section, and save all of it, including the `[gdrive]` line, as a Kaggle Secret named `RCLONE_CONF` (or pass `drive_secret="OTHER_NAME"`):
+   ```bash
+   rclone config show gdrive
+   ```
+3. Attach the secret to the job's kernel in the Kaggle editor (Add-ons > Secrets). The kernel has to exist first, so the first run fails with a message saying the secret is missing.
+
+Treat that config as a password: never commit it.
+
+**Good to know**
+
+- Let kmodal create the Drive folder. With `drive.file`, rclone can't see folders you made by hand.
+- The whole folder is downloaded at the start of every run. Keep training data in Kaggle datasets.
+- Files are never deleted from Drive, so clean up old checkpoints yourself.
+- If the session is killed, anything since the last sync is lost. Call `drive_commit()` after checkpoints you care about.
+- If the last sync fails, you still get the return value, plus a warning.
+- `.map` gives each item its own subfolder (`m0`, `m1`, ...).
+- In local runs, `drive_path()` is just `./kmodal_drive` and nothing is uploaded.
 
 ## How it works
 
